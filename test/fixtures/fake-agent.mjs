@@ -389,6 +389,7 @@ for await (const line of rl) {
 			// retries N times again.
 			const retries = Number(/retries (\d+)/u.exec(text)?.[1] ?? Infinity);
 			const asksPermission = text.includes("permission");
+			const streamEof = text.includes("stream-eof");
 			const log = (line) => process.stderr.write(`I1114 22:07:04.512301 48213 local_connection.py:553] ${line}\n`);
 			log(`Starting inference with model gemini-4-hydrogen; access_token=ya29.fake-secret-access-token`);
 			if (text.includes("echo")) log(`prompt: ${text}`);
@@ -421,10 +422,14 @@ for await (const line of rl) {
 					return;
 				}
 				if (attempt < retries) {
-					// Split mid-line: stderr chunks do not follow line boundaries.
-					process.stderr.write("W1114 22:07:04.512301 48213 http_client.go:211] Error 429, Message: Resource has been ex");
-					process.stderr.write("hausted (e.g. check quota)., Status: RESOURCE_EXHAUSTED\n");
-					log(`planner_generator.go:359 Encountered retryable api error. retrying in ${delays[Math.min(attempt, delays.length - 1)]}`);
+					if (streamEof) {
+						log(`run.go:308 Run: attempt ${attempt + 1} failed (stream reading error: unexpected EOF), retrying in ${delays[Math.min(attempt, delays.length - 1)]}`);
+					} else {
+						// Split mid-line: stderr chunks do not follow line boundaries.
+						process.stderr.write("W1114 22:07:04.512301 48213 http_client.go:211] Error 429, Message: Resource has been ex");
+						process.stderr.write("hausted (e.g. check quota)., Status: RESOURCE_EXHAUSTED\n");
+						log(`planner_generator.go:359 Encountered retryable api error. retrying in ${delays[Math.min(attempt, delays.length - 1)]}`);
+					}
 					attempt++;
 					return;
 				}

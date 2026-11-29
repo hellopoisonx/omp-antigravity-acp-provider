@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -33,6 +34,8 @@ export interface AntigravityProcessOptions {
 	controlEnv?: Record<string, string>;
 	/** Directory placed first on the child's PATH (the `nc` shim). */
 	pathPrepend?: string;
+	/** Optional ACP log file path to tail for safety-monitor diagnostics. */
+	logFile?: string;
 }
 
 export interface ProcessExit {
@@ -135,6 +138,9 @@ export class AntigravityProcess {
 	/** True when the spawned command was given `--ide-mcp-port`, so the model can
 	 * only reach the bridged tools once agy has listed them. */
 	readonly ideChannel: boolean;
+	/** Per-process agy log file when `--log-file` was configured (or explicitly supplied). */
+	readonly logFile: string | undefined;
+	private readonly ownedLogFile: string | undefined;
 	readonly child: ChildProcessWithoutNullStreams;
 	readonly input: ReadableStream<Uint8Array>;
 	readonly output: WritableStream<Uint8Array>;
@@ -156,19 +162,31 @@ export class AntigravityProcess {
 			// A fixture reaches the tool channel through the control environment
 			// instead; only the real CLI launch takes `--ide-mcp-port`.
 			this.ideChannel = false;
+			this.logFile = options.logFile;
 		} else {
 			const nodeBinary = resolveNodeBinary(options.env?.NODE, options.env ?? process.env);
+			const managedLogFile =
+				options.entryPath || options.logFile
+					? undefined
+					: path.join(os.tmpdir(), `pi-antigravity-acp-${process.pid}-${nextGeneration++}.log`);
+			const candidateLogFile = options.logFile ?? managedLogFile;
 			const launch = options.entryPath
 				? { command: nodeBinary, args: [options.entryPath, ...(options.args ?? [])], autoApprove: false }
 				: resolveAntigravityAcpLaunch({
 					autoApprove: options.autoApprove === true,
-					...(options.projectDir ? { projectDir: options.projectDir } : {}),
 					...(options.ideMcpPort === undefined ? {} : { ideMcpPort: options.ideMcpPort }),
+					...(candidateLogFile ? { logFile: candidateLogFile } : {}),
 				});
 			command = nodeBinary;
 			args = [resolveSupervisorEntry(), "--command", launch.command, ...launch.args];
 			this.autoApprove = launch.autoApprove === true;
 			this.ideChannel = launch.args.includes("--ide-mcp-port");
+			if (launch.args.includes("--log-file") && candidateLogFile) {
+				this.logFile = candidateLogFile;
+				this.ownedLogFile = managedLogFile;
+			} else {
+				this.logFile = options.logFile;
+			}
 		}
 		let resolveExit!: (exit: ProcessExit) => void;
 		this.exited = new Promise((resolve) => {
@@ -287,6 +305,13 @@ export class AntigravityProcess {
 	): void {
 		if (this.settled) return;
 		this.settled = true;
+		if (this.ownedLogFile) {
+			try {
+				fs.rmSync(this.ownedLogFile, { force: true });
+			} catch {
+				// Best-effort cleanup of per-process temporary log.
+			}
+		}
 		resolve({ code, signal, stderrTail: redact(stderrTail) });
 	}
 }

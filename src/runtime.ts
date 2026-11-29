@@ -28,7 +28,7 @@ import {
 	resolveAntigravityAcpLaunch,
 	type AntigravityAuthHealth,
 } from "./acp/antigravity.js";
-import { prepareAgentWorkspace } from "./acp/agent.js";
+import { prepareAgentWorkspace, prepareDefaultAgentWorkspace } from "./acp/agent.js";
 import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
 import { applyCredentialStorageEnvironment } from "./acp/credential-storage.js";
@@ -924,10 +924,11 @@ export class AntigravityRuntime {
 		signal?: AbortSignal,
 	): Promise<Binding> {
 		const projectDir = process.cwd();
-		// agy runs inside the private Agy-agent workspace whose definition declares
-		// `tools: []`; that is what keeps agy's own file, shell and browser tools
-		// out of the model's function list. OMP tools arrive over the ide channel.
-		const cwd = prepareAgentWorkspace(projectDir);
+		// agy runs on its default agent (avoiding the ~4x custom-agent quota cost)
+		// inside a private workspace whose PreToolUse hook denies agy's native tools
+		// and allows only OMP tools arriving over `--ide-mcp-port`.
+		const workspace = prepareDefaultAgentWorkspace(projectDir);
+		const cwd = workspace.cwd;
 		let binding: Binding | undefined;
 		let bridge: PiMcpBridge | undefined;
 		let control: McpControlServer | undefined;
@@ -946,15 +947,24 @@ export class AntigravityRuntime {
 				ideChannel = { port: handshake.port, env: handshake.env };
 			}
 		}
+		const controlEnv =
+			workspace.env || ideChannel?.env
+				? { ...workspace.env, ...ideChannel?.env }
+				: undefined;
 		const connection = this.createConnection({
 			cwd,
 			projectDir,
 			autoApprove: requestedMode === "yolo",
-			...(ideChannel === undefined ? {} : { ideMcpPort: ideChannel.port, controlEnv: ideChannel.env }),
+			...(ideChannel === undefined ? {} : { ideMcpPort: ideChannel.port }),
+			...(controlEnv === undefined ? {} : { controlEnv }),
 			...(ideChannel === undefined ? {} : { pathPrepend: ensureNcShim() }),
 			handlers: {
 				onUpdate: (notification) => this.consumeUpdate(binding, notification),
 				onPermission: (request) => this.requestPermission(binding, request),
+				// agy retries in silence; without this the turn shows no progress at all.
+				onRetryNote: (sessionId, note) => {
+					if (binding && sessionId === binding.session.sessionId) binding.writer?.thinking(`\n[Antigravity retry] ${note}\n`);
+				},
 			},
 		});
 		try {

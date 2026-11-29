@@ -2,7 +2,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { AGENT_NAME } from "./agent.js";
 import { AntigravityAcpError } from "./errors.js";
 
 export interface AntigravityLaunch {
@@ -16,10 +15,10 @@ export interface AntigravityLaunch {
 export interface AntigravityLaunchOptions {
 	/** Pass `--dangerously-skip-permissions` to the CLI. */
 	autoApprove?: boolean;
-	/** Workspace the Agy agent may act in (`--add-dir`). */
-	projectDir?: string;
 	/** Loopback tool channel agy reaches through its own `nc` dial. */
 	ideMcpPort?: number;
+	/** Per-process ACP log file (`--log-file`). */
+	logFile?: string;
 }
 
 export function resolveAntigravityAcpLaunch(options?: AntigravityLaunchOptions): AntigravityLaunch {
@@ -173,9 +172,10 @@ export function isAgyCliCommand(command: string): boolean {
 
 /** The single-binary `agy` CLI serves the same ACP agent through a subcommand and
  * keeps its credential store under the same app data dir as the archive build.
- * It is also the only launch that can run a named Agy agent: `--agent` with an
- * empty `tools:` definition is what keeps agy's own tools away from the model,
- * and `--ide-mcp-port` is the one channel those tools are replaced through. */
+ * Every session runs on agy's default agent (no `--agent`, avoiding the ~4x
+ * custom-agent quota multiplier in agy >= 1.5.17, and no `--add-dir`, so the
+ * user's project customizations are not loaded); `--ide-mcp-port` bridges OMP
+ * tools and `.agents/hooks.json` blocks agy's native tools. */
 function agyCliLaunch(
 	command: string,
 	source: AntigravityLaunch["source"],
@@ -187,9 +187,8 @@ function agyCliLaunch(
 		args: [
 			"acp",
 			"--app_data_dir=antigravity-acp",
-			"--agent", AGENT_NAME,
 			"--include-default-customizations=false",
-			...(options?.projectDir ? ["--add-dir", options.projectDir] : []),
+			...(options?.logFile ? ["--log-file", options.logFile] : []),
 			...(options?.ideMcpPort === undefined ? [] : ["--ide-mcp-port", String(options.ideMcpPort)]),
 			...(autoApprove ? ["--dangerously-skip-permissions"] : []),
 		],

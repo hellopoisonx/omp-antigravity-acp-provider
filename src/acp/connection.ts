@@ -20,7 +20,12 @@ import { boundedNdjsonStream } from "./bounded-stream.js";
 import { abortError, AntigravityAcpError, redact } from "./errors.js";
 import { AntigravityProcess, type AntigravityProcessOptions } from "./process.js";
 import { PromptWatchdog } from "./prompt-watchdog.js";
-import { ResourceExhaustionTracker } from "./quota.js";
+import {
+	LogFileTailer,
+	PrecheckFallbackTracker,
+	ResourceExhaustionTracker,
+	StreamRetryTracker,
+} from "./quota.js";
 import {
 	decodeSessionState,
 	findSessionSelector,
@@ -35,6 +40,8 @@ const DEFAULT_OPERATION_TIMEOUT_MS = 120_000;
 export interface AntigravityConnectionHandlers {
 	onUpdate?: (notification: SessionNotification) => void | Promise<void>;
 	onPermission?: (request: RequestPermissionRequest) => Promise<RequestPermissionResponse>;
+	/** agy restarts a model call after a retryable failure and reports nothing over ACP. */
+	onRetryNote?: (sessionId: string, note: string) => void;
 }
 
 export interface AntigravityConnectionOptions extends AntigravityProcessOptions {
@@ -59,6 +66,9 @@ export class AntigravityAcpConnection {
 	private readonly promptWorkIdleTimeoutMs: number;
 	private readonly watchdogs = new Map<string, PromptWatchdog>();
 	private readonly exhaustion = new Map<string, ResourceExhaustionTracker>();
+	private readonly streams = new Map<string, StreamRetryTracker>();
+	private readonly prechecks = new Map<string, PrecheckFallbackTracker>();
+	private readonly logTailers = new Map<string, LogFileTailer>();
 	private readonly protocolFailure: Promise<never>;
 	private readonly processFailure: Promise<never>;
 	private readonly sessions = new Map<string, SessionState>();
@@ -75,7 +85,17 @@ export class AntigravityAcpConnection {
 		new PromptWatchdog(this.promptIdleTimeoutMs, this.promptWorkIdleTimeoutMs, () => undefined).dispose();
 		this.process = new AntigravityProcess(options);
 		this.process.onStderrLine((line) => {
-			for (const tracker of this.exhaustion.values()) tracker.noteStderrLine(line);
+			for (const [sessionId, tracker] of this.exhaustion) {
+				const note = tracker.noteStderrLine(line);
+				if (note) this.handlers.onRetryNote?.(sessionId, note);
+			}
+			for (const [sessionId, tracker] of this.streams) {
+				const note = tracker.noteStderrLine(line);
+				if (note) this.handlers.onRetryNote?.(sessionId, note);
+			}
+			if (!this.process.logFile) {
+				for (const tracker of this.prechecks.values()) tracker.noteLogLine(line);
+			}
 		});
 		let rejectProtocolFailure!: (error: Error) => void;
 		this.protocolFailure = new Promise<never>((_resolve, reject) => {
@@ -109,6 +129,7 @@ export class AntigravityAcpConnection {
 		this.connection = client({ name: "pi-antigravity-acp-provider" })
 			.onRequest(methods.client.session.requestPermission, async ({ params: request }) => {
 				this.exhaustion.get(request.sessionId)?.noteProgress();
+				this.streams.get(request.sessionId)?.noteProgress();
 				const release = this.watchdogs.get(request.sessionId)?.beginPermission();
 				try {
 					return (await this.handlers.onPermission?.(request)) ?? { outcome: { outcome: "cancelled" } };
@@ -119,6 +140,8 @@ export class AntigravityAcpConnection {
 			.onNotification(methods.client.session.update, async ({ params: notification }) => {
 				this.watchdogs.get(notification.sessionId)?.noteUpdate(notification);
 				this.exhaustion.get(notification.sessionId)?.noteProgress();
+				this.streams.get(notification.sessionId)?.noteProgress();
+				this.logTailers.get(notification.sessionId)?.poll();
 				if (notification.update.sessionUpdate === "config_option_update") {
 					this.updateSessionState(notification.sessionId, notification.update);
 				} else if (notification.update.sessionUpdate === "current_mode_update") {
@@ -436,8 +459,25 @@ export class AntigravityAcpConnection {
 			rejectStall(new AntigravityAcpError("quota", message));
 			void this.close().catch(() => undefined);
 		});
+		// Likewise for a response stream that dies mid-call: agy restarts it in silence.
+		const streams = new StreamRetryTracker((message) => {
+			rejectStall(new AntigravityAcpError("model", message));
+			void this.close().catch(() => undefined);
+		});
+		// Stop turns early when agy's safety pre-check itself is rate limited and falls back to the large review model.
+		const precheck = new PrecheckFallbackTracker((message) => {
+			void this.cancel(request.sessionId).catch(() => undefined);
+			rejectStall(new AntigravityAcpError("quota", message));
+			void this.close().catch(() => undefined);
+		});
+		const logTailer = this.process.logFile
+			? new LogFileTailer(this.process.logFile, (line) => precheck.noteLogLine(line))
+			: undefined;
 		this.watchdogs.set(request.sessionId, watchdog);
 		this.exhaustion.set(request.sessionId, exhaustion);
+		this.streams.set(request.sessionId, streams);
+		this.prechecks.set(request.sessionId, precheck);
+		if (logTailer) this.logTailers.set(request.sessionId, logTailer);
 		watchdog.arm();
 		try {
 			return await Promise.race([
@@ -447,8 +487,14 @@ export class AntigravityAcpConnection {
 		} finally {
 			watchdog.dispose();
 			exhaustion.dispose();
+			streams.dispose();
+			precheck.dispose();
+			logTailer?.dispose();
 			this.watchdogs.delete(request.sessionId);
 			this.exhaustion.delete(request.sessionId);
+			this.streams.delete(request.sessionId);
+			this.prechecks.delete(request.sessionId);
+			this.logTailers.delete(request.sessionId);
 		}
 	}
 

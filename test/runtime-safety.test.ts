@@ -37,8 +37,10 @@ function setup(
 	const log = path.join(root, "calls.jsonl"); fs.writeFileSync(log, "");
 	const connections: AntigravityAcpConnection[] = [];
 	const runtime = new AntigravityRuntime((options) => {
-		const connection = new AntigravityAcpConnection({ ...options, command: process.execPath,
-			args: [fakeAgent, ...(scenario ? [scenario] : [])], env: { ...process.env, FAKE_AGENT_LOG_FILE: log } });
+		const connection = new AntigravityAcpConnection({
+			...options, command: process.execPath,
+			args: [fakeAgent, ...(scenario ? [scenario] : [])], env: { ...process.env, FAKE_AGENT_LOG_FILE: log }
+		});
 		connections.push(connection); return connection;
 	}, mode, store, runtimeOptions);
 	runtimes.push(runtime);
@@ -167,9 +169,11 @@ describe("context size from usage_update", () => {
 		expect(first.usage.totalTokens).toBe(1000);
 		const call = first.content.find((block) => block.type === "toolCall");
 		if (call?.type !== "toolCall") throw new Error("missing call");
-		const final = await drain(runtime.stream(model, { tools, messages: [user("bridge usage"), first,
+		const final = await drain(runtime.stream(model, {
+			tools, messages: [user("bridge usage"), first,
 			{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "done" }], isError: false, timestamp: 2 },
-		] }, { sessionId: "usage", apiKey: "test-key" }));
+			]
+		}, { sessionId: "usage", apiKey: "test-key" }));
 		expect(final.stopReason).toBe("stop");
 		expect(final.usage).toMatchObject({ output: 200, totalTokens: 1800 });
 		expect(isContextOverflow(final, 1800)).toBe(false);
@@ -197,12 +201,12 @@ describe("context size from usage_update", () => {
 	it.each([
 		["1.5.0", [25814, 26766, 26947],
 			[{ input: 25400, output: 639, reasoning: 516, cacheRead: 13635 },
-				{ input: 7301, output: 457, reasoning: 264, cacheRead: 71480 },
-				{ input: 2307, output: 98, reasoning: 93, cacheRead: 24542 }]],
+			{ input: 7301, output: 457, reasoning: 264, cacheRead: 71480 },
+			{ input: 2307, output: 98, reasoning: 93, cacheRead: 24542 }]],
 		["1.4.3", [46697, 48600, 25630],
 			[{ input: 28360, output: 1158, reasoning: 818, cacheRead: 57059 },
-				{ input: 7185, output: 446, reasoning: 243, cacheRead: 68159 },
-				{ input: 2280, output: 55, reasoning: 50, cacheRead: 23295 }]],
+			{ input: 7185, output: 446, reasoning: 243, cacheRead: 68159 },
+			{ input: 2280, output: 55, reasoning: 50, cacheRead: 23295 }]],
 	] as const)("replays ACP %s captures across three turns without corrupting Pi's budget or billed cost", async (version, contexts, billed) => {
 		const { runtime } = setup();
 		const pricedModel = { ...model, cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0 } };
@@ -320,9 +324,13 @@ describe("session lifecycle", () => {
 		const call = first.content.find((block) => block.type === "toolCall");
 		if (call?.type !== "toolCall") throw new Error("missing permission tool call");
 
-		const second = await drain(runtime.stream(model, { messages: [...messages, first, { role: "toolResult", toolCallId: call.id,
-			toolName: PERMISSION_TOOL_NAME, content: [{ type: "text", text: "Rejected" }], isError: false, timestamp: 2,
-			details: { kind: PERMISSION_RESULT_KIND, requestId: call.id, optionId: "reject-once", cancelled: false } }] }, options));
+		const second = await drain(runtime.stream(model, {
+			messages: [...messages, first, {
+				role: "toolResult", toolCallId: call.id,
+				toolName: PERMISSION_TOOL_NAME, content: [{ type: "text", text: "Rejected" }], isError: false, timestamp: 2,
+				details: { kind: PERMISSION_RESULT_KIND, requestId: call.id, optionId: "reject-once", cancelled: false }
+			}]
+		}, options));
 
 		expect(second.stopReason).toBe("stop");
 		expect(connections).toHaveLength(1);
@@ -430,10 +438,12 @@ describe("instruction updates during continuations", () => {
 		const first = await drain(firstRuntime.runtime.stream(model, firstContext, { sessionId: "rules", apiKey: "test-key" }));
 		const call = first.content.find((block) => block.type === "toolCall");
 		if (call?.type !== "toolCall") throw new Error("missing call");
-		const context = normalizeContext({ messages: [...firstContext.messages, first,
+		const context = normalizeContext({
+			messages: [...firstContext.messages, first,
 			{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "completed" }], isError: false, timestamp: 2 },
 			{ role: "system", content: "UPDATED_RULE", timestamp: 3 },
-		] });
+			]
+		});
 		const second = await drain(firstRuntime.runtime.stream(model, context, { sessionId: "rules", apiKey: "test-key" }));
 		expect(second.stopReason).toBe("stop"); expect(store.get("rules")).toBeUndefined();
 		const next = restart ? setup(undefined, "yolo", store) : firstRuntime;
@@ -451,11 +461,15 @@ describe("instruction updates during continuations", () => {
 		const first = await drain(runtime.stream(model, context, { sessionId: "permission-rules", apiKey: "test-key" }));
 		const call = first.content.find((block) => block.type === "toolCall");
 		if (call?.type !== "toolCall") throw new Error("missing broker");
-		const resumed = normalizeContext({ messages: [...context.messages, first,
-			{ role: "toolResult", toolCallId: call.id, toolName: PERMISSION_TOOL_NAME,
-				content: [{ type: "text", text: "Rejected" }], details: { kind: PERMISSION_RESULT_KIND, requestId: call.id, optionId: "reject-once", cancelled: false }, isError: false, timestamp: 2 },
+		const resumed = normalizeContext({
+			messages: [...context.messages, first,
+			{
+				role: "toolResult", toolCallId: call.id, toolName: PERMISSION_TOOL_NAME,
+				content: [{ type: "text", text: "Rejected" }], details: { kind: PERMISSION_RESULT_KIND, requestId: call.id, optionId: "reject-once", cancelled: false }, isError: false, timestamp: 2
+			},
 			{ role: "system", content: "NEW_RULE", timestamp: 3 },
-		] });
+			]
+		});
 		const second = await drain(runtime.stream(model, resumed, { sessionId: "permission-rules", apiKey: "test-key" }));
 		expect(second.stopReason).toBe("stop");
 		await drain(runtime.stream(model, normalizeContext({ messages: [...resumed.messages, second, user("next", 4)] }), { sessionId: "permission-rules", apiKey: "test-key" }));
@@ -505,9 +519,11 @@ describe("abort cleanup", () => {
 			if (call?.type !== "toolCall") throw new Error("missing tool");
 			vi.advanceTimersByTime(130_000);
 			expect((await runtime.snapshot()).processes[0]?.waitingForTools).toBe(1);
-			const second = await drain(runtime.stream(model, { tools, messages: [user("use bridge"), first,
+			const second = await drain(runtime.stream(model, {
+				tools, messages: [user("use bridge"), first,
 				{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "long tool result" }], isError: false, timestamp: 2 },
-			] }, { sessionId: "long-tool", apiKey: "test-key" }));
+				]
+			}, { sessionId: "long-tool", apiKey: "test-key" }));
 			expect(second.content).toEqual([{ type: "text", text: "long tool result" }]);
 		} finally { vi.useRealTimers(); await runtime.close(); }
 	});
@@ -524,11 +540,15 @@ describe("abort cleanup", () => {
 
 		// Pi answers both calls at once, faster than the provider's tool batching window.
 		const second = await Promise.race([
-			drain(runtime.stream(model, { tools, messages: [...messages, first,
+			drain(runtime.stream(model, {
+				tools, messages: [...messages, first,
 				{ role: "toolResult", toolCallId: echo.id, toolName: echo.name, content: [{ type: "text", text: "echoed" }], isError: false, timestamp: 2 },
-				{ role: "toolResult", toolCallId: permission.id, toolName: PERMISSION_TOOL_NAME, content: [{ type: "text", text: "Allowed" }], isError: false, timestamp: 3,
-					details: { kind: PERMISSION_RESULT_KIND, requestId: permission.id, optionId: "allow-once", cancelled: false } },
-			] }, { sessionId: "mixed", apiKey: "test-key" })),
+				{
+					role: "toolResult", toolCallId: permission.id, toolName: PERMISSION_TOOL_NAME, content: [{ type: "text", text: "Allowed" }], isError: false, timestamp: 3,
+					details: { kind: PERMISSION_RESULT_KIND, requestId: permission.id, optionId: "allow-once", cancelled: false }
+				},
+				]
+			}, { sessionId: "mixed", apiKey: "test-key" })),
 			new Promise<never>((_, reject) => setTimeout(() => reject(new Error("continuation hung")), 3000)),
 		]);
 		expect(second.stopReason).toBe("stop");
@@ -542,9 +562,11 @@ describe("abort cleanup", () => {
 		const { runtime } = setup();
 		const internals = runtime as unknown as { requestPiTool(binding: unknown, invocation: unknown): Promise<{ isError?: boolean }> };
 		const release = vi.fn();
-		const binding = { session: { sessionId: "unit" }, connection: { holdPromptWatchdog: () => release },
+		const binding = {
+			session: { sessionId: "unit" }, connection: { holdPromptWatchdog: () => release },
 			writer: { finished: false, toolCall: () => { throw new Error("writer failed"); } }, permission: undefined,
-			pendingTools: new Map(), abortRequested: false, toolBatchTimer: undefined };
+			pendingTools: new Map(), abortRequested: false, toolBatchTimer: undefined
+		};
 		expect(await internals.requestPiTool(binding, { id: "one", name: "echo", arguments: {} })).toMatchObject({ isError: true });
 		expect(release).toHaveBeenCalledTimes(1); expect(binding.pendingTools.size).toBe(0);
 		binding.abortRequested = true;
@@ -557,8 +579,10 @@ describe("abort cleanup", () => {
 		try {
 			const { runtime } = setup();
 			const internals = runtime as unknown as { requestPermission(binding: unknown, request: unknown): Promise<unknown> };
-			const binding = { session: { sessionId: "unit" }, abortRequested: false, permission: undefined,
-				writer: { finished: true, toolCall: vi.fn(() => { throw new Error("cannot expose"); }), done: vi.fn() } };
+			const binding = {
+				session: { sessionId: "unit" }, abortRequested: false, permission: undefined,
+				writer: { finished: true, toolCall: vi.fn(() => { throw new Error("cannot expose"); }), done: vi.fn() }
+			};
 			const request = { sessionId: "unit", options: [], toolCall: { toolCallId: "native" } };
 			const cancelled = { outcome: { outcome: "cancelled" } };
 			expect(await internals.requestPermission(binding, request)).toEqual(cancelled);
@@ -579,9 +603,11 @@ describe("abort cleanup", () => {
 		try {
 			const { runtime } = setup();
 			const internals = runtime as unknown as { awaitContinuation(binding: unknown, signal?: AbortSignal): Promise<void> };
-			const binding = { session: { sessionId: "unit" }, abortRequested: false, pendingTools: new Map(),
+			const binding = {
+				session: { sessionId: "unit" }, abortRequested: false, pendingTools: new Map(),
 				turnCompletion: new Promise<void>((resolve) => { complete = resolve; }),
-				connection: { cancel: vi.fn(async () => undefined), close: vi.fn(async () => undefined) } };
+				connection: { cancel: vi.fn(async () => undefined), close: vi.fn(async () => undefined) }
+			};
 			const controller = new AbortController();
 			pending = internals.awaitContinuation(binding, controller.signal);
 			controller.abort(); expect(binding.connection.cancel).toHaveBeenCalledTimes(1);
@@ -703,6 +729,28 @@ describe("quota exhaustion", () => {
 		expect(store.get("exhausted")?.messageCount ?? 0).toBe(0);
 	});
 
+	it("surfaces dropped-stream retry notes in thinking and fails on the third restart", async () => {
+		const { runtime } = setup("resource-exhausted");
+		const message = await turn(runtime, [user("stream-eof")], "stream-eof-fail");
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toMatch(/^Antigravity stream dropped:/u);
+		expect(message.content).toContainEqual(expect.objectContaining({
+			type: "thinking",
+			thinking: expect.stringContaining("[Antigravity retry] Antigravity restarted the model call after a dropped stream"),
+		}));
+	});
+
+	it("surfaces retry notes in thinking when a dropped-stream turn recovers", async () => {
+		const { runtime } = setup("resource-exhausted");
+		const message = await turn(runtime, [user("stream-eof retries 1")], "stream-eof-recover");
+		expect(message.stopReason).toBe("stop");
+		expect(message.content).toContainEqual(expect.objectContaining({
+			type: "thinking",
+			thinking: expect.stringContaining("[Antigravity retry] Antigravity restarted the model call after a dropped stream (next retry in 4s)"),
+		}));
+		expect(message.content).toContainEqual({ type: "text", text: "PONG" });
+	});
+
 	it("leaves a normal reply that quotes the wording untouched", async () => {
 		const { runtime } = quotaSetup();
 		const message = await turn(runtime, [user("quoted")], "quota");
@@ -715,15 +763,21 @@ describe("context handoff transport", () => {
 	it("sends active text/images and bounded labelled results through the ACP child", async () => {
 		const { runtime, entries } = setup();
 		const image = { type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" };
-		const context = normalizeContext({ messages: [
-			{ role: "system", content: "BASE_RULE", sections: { rule: "OLD_RULE" }, timestamp: 0 },
-			{ role: "user", content: [{ type: "text", text: "ACTIVE_REQUEST" }, image], timestamp: 1 },
-			{ role: "assistant", content: [{ type: "toolCall", id: "external-call", name: "read", arguments: { path: "a.ts" } }],
-				api: model.api, provider: "other-provider", model: "external", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "toolUse", timestamp: 2 },
-			{ role: "toolResult", toolCallId: "external-call", toolName: "read", content: [{ type: "text", text: "x".repeat(40_000) + "RESULT_TAIL" }], isError: false, timestamp: 3 },
-			{ role: "system", content: "NEW_RULE", sections: { rule: "UPDATED_RULE" }, timestamp: 4 },
-		] });
+		const context = normalizeContext({
+			messages: [
+				{ role: "system", content: "BASE_RULE", sections: { rule: "OLD_RULE" }, timestamp: 0 },
+				{ role: "user", content: [{ type: "text", text: "ACTIVE_REQUEST" }, image], timestamp: 1 },
+				{
+					role: "assistant", content: [{ type: "toolCall", id: "external-call", name: "read", arguments: { path: "a.ts" } }],
+					api: model.api, provider: "other-provider", model: "external", usage: {
+						input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+					}, stopReason: "toolUse", timestamp: 2
+				},
+				{ role: "toolResult", toolCallId: "external-call", toolName: "read", content: [{ type: "text", text: "x".repeat(40_000) + "RESULT_TAIL" }], isError: false, timestamp: 3 },
+				{ role: "system", content: "NEW_RULE", sections: { rule: "UPDATED_RULE" }, timestamp: 4 },
+			]
+		});
 		const response = await drain(runtime.stream({ ...model, input: ["text", "image"] }, context, { sessionId: "handoff", apiKey: "test-key" }));
 		expect(response.stopReason).toBe("stop");
 		const prompts = entries().filter((entry) => entry.method === "session/prompt");
@@ -761,9 +815,11 @@ describe("tool projection diagnostics", () => {
 		const first = await drain(runtime.stream(model, { tools, messages: [user("use bridge")] }, { sessionId: "changed-tools", apiKey: "test-key" }));
 		const call = first.content.find((block) => block.type === "toolCall");
 		if (call?.type !== "toolCall") throw new Error("missing tool");
-		const next = await drain(runtime.stream(model, { tools: [...tools, { name: "unprojectable", description: "bad", parameters: Type.String() }], messages: [user("use bridge"), first,
+		const next = await drain(runtime.stream(model, {
+			tools: [...tools, { name: "unprojectable", description: "bad", parameters: Type.String() }], messages: [user("use bridge"), first,
 			{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "result" }], isError: false, timestamp: 2 },
-		] }, { sessionId: "changed-tools", apiKey: "test-key" }));
+			]
+		}, { sessionId: "changed-tools", apiKey: "test-key" }));
 		expect(next.stopReason).toBe("stop"); expect(connections).toHaveLength(2);
 		expect((await runtime.snapshot()).processes[0]?.omittedTools[0]?.name).toBe("unprojectable");
 		const prompts = entries().filter((entry) => entry.method === "session/prompt");

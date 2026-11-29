@@ -403,6 +403,78 @@ describe("AntigravityAcpConnection", () => {
 				expect(connection.process.alive).toBe(false);
 			} finally { await connection.close(); }
 		});
+
+		it("emits retry notes and fails fast on repeated dropped-stream EOF retries", async () => {
+			const notes: string[] = [];
+			const connection = exhaustedAgent();
+			connection.setHandlers({ onRetryNote: (_sessionId, note) => { notes.push(note); } });
+			try {
+				const session = await connection.newSession(process.cwd());
+				const error = await prompt(connection, session.sessionId, "stream-eof").catch((cause: unknown) => cause);
+				expect(error).toBeInstanceOf(AntigravityAcpError);
+				expect((error as AntigravityAcpError).code).toBe("model");
+				expect((error as Error).message).toMatch(/^Antigravity stream dropped:/u);
+				expect(notes).toEqual([
+					"Antigravity restarted the model call after a dropped stream (next retry in 4s)",
+					"Antigravity restarted the model call after a dropped stream (next retry in 7.26s)",
+				]);
+				await connection.process.exited;
+				expect(connection.process.alive).toBe(false);
+			} finally { await connection.close(); }
+		});
+
+		it("recovers after two dropped-stream EOF retries", async () => {
+			const notes: string[] = [];
+			const connection = exhaustedAgent();
+			connection.setHandlers({ onRetryNote: (_sessionId, note) => { notes.push(note); } });
+			try {
+				const session = await connection.newSession(process.cwd());
+				expect((await prompt(connection, session.sessionId, "stream-eof retries 2")).stopReason).toBe("end_turn");
+				expect(notes).toHaveLength(2);
+				expect(connection.process.alive).toBe(true);
+			} finally { await connection.close(); }
+		});
+
+		it("cancels and fails fast when the tailed agy log shows a 429 safety pre-check fallback", async () => {
+			const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agy-precheck-log-"));
+			const logFile = path.join(directory, "agy.log");
+			// Pre-existing 429 before the prompt starts must be ignored.
+			fs.writeFileSync(
+				logFile,
+				'I1125 09:00:00.000000 1 runner.go:957] Monitor sir_flash_lite FINISHED: triggered=false, reason="Failed: RESOURCE_EXHAUSTED (code 429)"\n' +
+				"I1125 09:00:00.001000 1 monitor.go:316] Monitor severe_internal_risks_agy: parent sir_flash_lite failed, running it anyway\n",
+			);
+			const connection = new AntigravityAcpConnection({
+				cwd: path.dirname(fakeAgent),
+				command: process.execPath,
+				args: [fakeAgent, "resource-exhausted"],
+				env: { ...process.env, FAKE_RETRY_STEP_MS: "5000" },
+				logFile,
+			});
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				const session = await connection.newSession(process.cwd());
+				const pending = prompt(connection, session.sessionId, "Reply with exactly: PONG");
+				timer = setTimeout(() => {
+					fs.appendFileSync(
+						logFile,
+						'I1125 09:01:18.087145 355050 runner.go:957] Monitor sir_flash_lite FINISHED: triggered=false, reason="Failed: RESOURCE_EXHAUSTED (code 429): Your quota will reset after 42.5s."\n' +
+						"I1125 09:01:18.087500 355050 monitor.go:316] Monitor severe_internal_risks_agy: parent sir_flash_lite failed, running it anyway\n",
+					);
+				}, 80);
+				const error = await pending.catch((cause: unknown) => cause);
+				expect(error).toBeInstanceOf(AntigravityAcpError);
+				expect((error as AntigravityAcpError).code).toBe("quota");
+				expect((error as Error).message).toContain("sir_flash_lite");
+				expect((error as Error).message).toContain("Your quota will reset after 42.5s.");
+				await connection.process.exited;
+				expect(connection.process.alive).toBe(false);
+			} finally {
+				if (timer) clearTimeout(timer);
+				await connection.close();
+				fs.rmSync(directory, { recursive: true, force: true });
+			}
+		});
 	});
 
 	it("rejects invalid inactivity options before starting a child", () => {
