@@ -475,6 +475,41 @@ describe("AntigravityAcpConnection", () => {
 				fs.rmSync(directory, { recursive: true, force: true });
 			}
 		});
+
+		it("keeps the turn running on a 429 safety pre-check fallback when AGY_BRIDGE_PRECHECK_CANCEL=0", async () => {
+			const directory = fs.mkdtempSync(path.join(os.tmpdir(), "agy-precheck-skip-"));
+			const logFile = path.join(directory, "agy.log");
+			fs.writeFileSync(logFile, "");
+			const previous = process.env.AGY_BRIDGE_PRECHECK_CANCEL;
+			process.env.AGY_BRIDGE_PRECHECK_CANCEL = "0";
+			const connection = new AntigravityAcpConnection({
+				cwd: path.dirname(fakeAgent),
+				command: process.execPath,
+				args: [fakeAgent, "resource-exhausted"],
+				env: { ...process.env, FAKE_RETRY_STEP_MS: "250" },
+				logFile,
+			});
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				const session = await connection.newSession(process.cwd());
+				const pending = prompt(connection, session.sessionId, "retries 1");
+				timer = setTimeout(() => {
+					fs.appendFileSync(
+						logFile,
+						'I1125 09:01:18.087145 355050 runner.go:957] Monitor sir_flash_lite FINISHED: triggered=false, reason="Failed: RESOURCE_EXHAUSTED (code 429): Your quota will reset after 42.5s."\n' +
+						"I1125 09:01:18.087500 355050 monitor.go:316] Monitor severe_internal_risks_agy: parent sir_flash_lite failed, running it anyway\n",
+					);
+				}, 40);
+				expect((await pending).stopReason).toBe("end_turn");
+				expect(connection.process.alive).toBe(true);
+			} finally {
+				if (timer) clearTimeout(timer);
+				if (previous === undefined) delete process.env.AGY_BRIDGE_PRECHECK_CANCEL;
+				else process.env.AGY_BRIDGE_PRECHECK_CANCEL = previous;
+				await connection.close();
+				fs.rmSync(directory, { recursive: true, force: true });
+			}
+		});
 	});
 
 	it("rejects invalid inactivity options before starting a child", () => {

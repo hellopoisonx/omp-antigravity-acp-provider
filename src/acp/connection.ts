@@ -466,6 +466,7 @@ export class AntigravityAcpConnection {
 		});
 		// Stop turns early when agy's safety pre-check itself is rate limited and falls back to the large review model.
 		const precheck = new PrecheckFallbackTracker((message) => {
+			if (process.env.AGY_BRIDGE_PRECHECK_CANCEL === "0") return;
 			void this.cancel(request.sessionId).catch(() => undefined);
 			rejectStall(new AntigravityAcpError("quota", message));
 			void this.close().catch(() => undefined);

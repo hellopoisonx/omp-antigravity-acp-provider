@@ -94,7 +94,10 @@ export const FALLBACK_MODELS: readonly Model<typeof API_ID>[] = [
  * exact server IDs live in thinkingLevelMap, allowing Shift+Tab to select the
  * corresponding low/medium/high variant without cluttering /model. */
 export function projectModels(models: readonly AcpModelInfo[]): Model<typeof API_ID>[] {
-	const safe = models.filter((candidate) => validModelId(candidate.modelId.trim()));
+	const safe = models.filter((candidate) => {
+		const id = candidate.modelId.trim();
+		return validModelId(id) && !isImageOnlyModel(id);
+	});
 	const groups = new Map<
 		string,
 		{ name: string; variants: Variants; members: AcpModelInfo[] }
@@ -152,13 +155,13 @@ export function restoreModels(stored: readonly unknown[]): Model<typeof API_ID>[
 		const candidate = entry as Partial<Model<typeof API_ID>>;
 		if (candidate.provider !== PROVIDER_ID || candidate.api !== API_ID) continue;
 		const id = typeof candidate.id === "string" ? candidate.id.trim() : "";
-		if (!validModelId(id) || ids.has(id)) continue;
+		if (!validModelId(id) || isImageOnlyModel(id) || ids.has(id)) continue;
 		const name = typeof candidate.name === "string" && candidate.name.trim() ? candidate.name.trim() : id;
 		if (candidate.reasoning === true) {
 			const variants: Variants = {};
 			for (const effort of ["low", "medium", "high", "xhigh"] as const) {
 				const value = candidate.thinkingLevelMap?.[effort];
-				if (typeof value === "string" && validModelId(value)) variants[effort] = value;
+				if (typeof value === "string" && validModelId(value) && !isImageOnlyModel(value)) variants[effort] = value;
 			}
 			if (Object.keys(variants).length === 0) continue;
 			restored.push(reasoningModel(id, name, variants));
@@ -199,8 +202,10 @@ export function modelForAcpStream(
 	const advertised = new Set(Object.values(discovered.thinkingLevelMap ?? {}));
 	if (supplied.length && supplied.every((id) => advertised.has(id))) return model;
 	const { thinkingLevelMap: _stale, ...base } = model;
-	return { ...base, reasoning: discovered.reasoning,
-		...(discovered.thinkingLevelMap && { thinkingLevelMap: discovered.thinkingLevelMap }) };
+	return {
+		...base, reasoning: discovered.reasoning,
+		...(discovered.thinkingLevelMap && { thinkingLevelMap: discovered.thinkingLevelMap })
+	};
 }
 
 /** Model row in the shape OMP's `registerProvider(name, config)` accepts. OMP rebuilds each
@@ -343,4 +348,12 @@ function titleFromId(id: string): string {
 
 function validModelId(id: string): boolean {
 	return id.length > 0 && id.length <= 128 && !/[\u0000-\u001f\u007f]/u.test(id);
+}
+
+// Image-generation models are not chat models and must not appear in /model.
+const IMAGE_ONLY_MODEL_IDS = new Set(["gemini-3.1-flash-image"]);
+
+function isImageOnlyModel(id: string): boolean {
+	const base = splitEffortSuffix(id)?.base ?? id;
+	return IMAGE_ONLY_MODEL_IDS.has(base);
 }

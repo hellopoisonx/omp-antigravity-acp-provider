@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	AuthBannerHold,
 	LogFileTailer,
 	PrecheckFallbackTracker,
 	quotaExhaustion,
@@ -10,6 +11,7 @@ import {
 	RESOURCE_EXHAUSTED_UNKNOWN_DELAY_MS,
 	ResourceExhaustionTracker,
 	StreamRetryTracker,
+	unauthenticatedEnding,
 } from "../src/acp/quota.js";
 
 const now = Date.UTC(2026, 9, 30, 12, 0);
@@ -40,6 +42,62 @@ describe("quotaExhaustion", () => {
 		expect(quotaExhaustion("Usage Limit Reached", now)).toBeUndefined();
 		expect(quotaExhaustion(`${notice()} Anything else.`, now)).toBeUndefined();
 		expect(quotaExhaustion(notice(" Your limit will reset in soon."), now)).toBeUndefined();
+	});
+});
+
+describe("unauthenticatedEnding", () => {
+	it("matches standalone 401 and expired banners", () => {
+		expect(unauthenticatedEnding("⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials."))
+			.toBe("UNAUTHENTICATED (code 401): Request had invalid authentication credentials.");
+		expect(unauthenticatedEnding("\n⚠ UNAUTHENTICATED (code 401): Request is missing required authentication credential.\n"))
+			.toBe("UNAUTHENTICATED (code 401): Request is missing required authentication credential.");
+		expect(unauthenticatedEnding("partial output\n⚠ UNAUTHENTICATED (code 401): bad token\n"))
+			.toBe("UNAUTHENTICATED (code 401): bad token");
+		expect(unauthenticatedEnding("\n⚠ Authentication expired. Please log back in.\n"))
+			.toBe("Authentication expired. Please log back in.");
+	});
+
+	it("ignores banners that are quoted inline or followed by more prose", () => {
+		expect(unauthenticatedEnding("agy said\n⚠ UNAUTHENTICATED (code 401): bad token\nThat line is agy's.")).toBeUndefined();
+		expect(unauthenticatedEnding("agy prints `⚠ Authentication expired. Please log back in.` when revoked.")).toBeUndefined();
+		expect(unauthenticatedEnding("⚠ Authentication expired. Please log back in. Extra text")).toBeUndefined();
+		expect(unauthenticatedEnding("⚠ Be careful!")).toBeUndefined();
+	});
+});
+
+describe("AuthBannerHold", () => {
+	it("holds split auth banners without emitting them and extracts the ending", () => {
+		const hold = new AuthBannerHold();
+		expect(hold.push("\n⚠ UNAUTH")).toBe("");
+		expect(hold.push("ENTICATED (code 401): Request had invalid credentials.\n")).toBe("");
+		expect(hold.consumeAuthEnding()).toBe("UNAUTHENTICATED (code 401): Request had invalid credentials.");
+		expect(hold.flush()).toBe("");
+	});
+
+	it("emits partial output while holding only the trailing auth banner", () => {
+		const hold = new AuthBannerHold();
+		expect(hold.push("partial output\n")).toBe("partial output");
+		expect(hold.push("⚠ UNAUTHENTICATED (code 401): expired\n")).toBe("");
+		expect(hold.consumeAuthEnding()).toBe("UNAUTHENTICATED (code 401): expired");
+		expect(hold.flush()).toBe("");
+	});
+
+	it("flushes non-auth text that starts with the warning symbol or quotes the banner mid-reply", () => {
+		const warn = new AuthBannerHold();
+		expect(warn.push("⚠")).toBe("");
+		expect(warn.push(" Be careful!")).toBe("⚠ Be careful!");
+		expect(warn.consumeAuthEnding()).toBeUndefined();
+		expect(warn.flush()).toBe("");
+
+		const quoted = new AuthBannerHold();
+		let out = "";
+		for (const chunk of [
+			"agy said\n⚠ UNAUTHENTICATED",
+			" (code 401): bad token\nThat line is agy's, not mine.",
+		]) out += quoted.push(chunk);
+		expect(quoted.consumeAuthEnding()).toBeUndefined();
+		out += quoted.flush();
+		expect(out).toBe("agy said\n⚠ UNAUTHENTICATED (code 401): bad token\nThat line is agy's, not mine.");
 	});
 });
 

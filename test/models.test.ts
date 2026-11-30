@@ -91,6 +91,17 @@ describe("projectModels", () => {
 		expect(models[0]?.thinkingLevelMap).toBeUndefined();
 	});
 
+	it("excludes image-only gemini-3.1-flash-image models and effort variants from the chat catalog", () => {
+		const models = projectModels([
+			{ modelId: "gemini-3.1-flash-image", name: "Gemini 3.1 Flash Image" },
+			{ modelId: "gemini-3.1-flash-image-low", name: "Gemini 3.1 Flash Image (Low)" },
+			{ modelId: "gemini-3.1-flash-image-high", name: "Gemini 3.1 Flash Image (High)" },
+			{ modelId: "gemini-3.8-flash-high", name: "Gemini 3.8 Flash (High)" },
+			{ modelId: "gemini-3.8-flash-low", name: "Gemini 3.8 Flash (Low)" },
+		]);
+		expect(models.map((model) => model.id)).toEqual(["gemini-3.8-flash"]);
+	});
+
 	it("registers separate Google-account and API-key login methods", async () => {
 		const { provider, runtime } = createAntigravityProvider();
 		try {
@@ -138,6 +149,25 @@ describe("restoreModels", () => {
 			{ ...carbon, id: "gemini-unsafe-tier", thinkingLevelMap: { low: "bad\ntier" } },
 			carbon,
 			{ ...carbon, name: "duplicate" },
+		]);
+		expect(restored).toEqual([carbon]);
+	});
+
+	it("drops persisted image-only gemini-3.1-flash-image entries and tiers", () => {
+		const carbon = discovered[0]!;
+		const restored = restoreModels([
+			{ ...carbon, id: "gemini-3.1-flash-image", name: "Gemini 3.1 Flash Image", reasoning: false },
+			{
+				...carbon,
+				id: "gemini-3.1-flash-image",
+				thinkingLevelMap: { low: "gemini-3.1-flash-image-low", high: "gemini-3.1-flash-image-high" },
+			},
+			{
+				...carbon,
+				id: "gemini-3.1-flash-image-high",
+				thinkingLevelMap: { high: "gemini-3.1-flash-image-high" },
+			},
+			carbon,
 		]);
 		expect(restored).toEqual([carbon]);
 	});

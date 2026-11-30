@@ -33,7 +33,7 @@ import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./a
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
 import { applyCredentialStorageEnvironment } from "./acp/credential-storage.js";
 import { applyAcpProxyEnvironment } from "./acp/proxy.js";
-import { quotaExhaustion } from "./acp/quota.js";
+import { AuthBannerHold, quotaExhaustion } from "./acp/quota.js";
 import { AcpSessionStore } from "./acp/session-store.js";
 import { sessionModels, sessionModes, type AcpModelInfo, type AcpNewSessionResponse, type SessionState } from "./acp/session-state.js";
 import { parseCliUsageQuota, parseUsageQuota, type AntigravityQuotaSnapshot } from "./acp/usage-quota.js";
@@ -105,6 +105,8 @@ interface Binding {
 	pendingContextCount: number;
 	pendingContextFingerprint: string;
 	writer: PiEventWriter | undefined;
+	authBuffer: AuthBannerHold;
+	authRetryContinuation: boolean;
 	permission: PendingPermission | undefined;
 	pendingTools: Map<string, PendingPiTool>;
 	/** Latest `usage_update.used` and the inference count of the running ACP prompt. */
@@ -632,6 +634,7 @@ export class AntigravityRuntime {
 				if (binding.permission) cancelPermission(binding);
 				if (binding.pendingTools.size > 0) cancelPiTools(binding, "Antigravity turn ended before Pi returned the tool result");
 			}
+			let authRetried = false;
 			if (binding.permission || binding.pendingTools.size > 0) {
 				const permission = binding.permission;
 				const permissionResult = permission ? findPermissionResult(context, permission.id) : undefined;
@@ -647,6 +650,8 @@ export class AntigravityRuntime {
 					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
 				} else {
 					binding.writer = writer;
+					binding.authBuffer.reset();
+					binding.authRetryContinuation = false;
 					this.touchBinding(binding);
 					this.noteContinuationInstructions(binding, context);
 					binding.pendingContextCount = context.messages.length;
@@ -670,15 +675,19 @@ export class AntigravityRuntime {
 						}
 					}
 					await this.awaitContinuation(binding, options.signal);
-					if (!writer.finished) {
-						writer.fail(
-							new AntigravityAcpError("protocol", permission
-								? "Antigravity ACP permission continuation ended without completing the response"
-								: "Antigravity ACP tool continuation ended without completing the response"),
-							options.signal?.aborted === true,
-						);
+					if (binding.authRetryContinuation && !writer.finished && !options.signal?.aborted) {
+						authRetried = true;
+					} else {
+						if (!writer.finished) {
+							writer.fail(
+								new AntigravityAcpError("protocol", permission
+									? "Antigravity ACP permission continuation ended without completing the response"
+									: "Antigravity ACP tool continuation ended without completing the response"),
+								options.signal?.aborted === true,
+							);
+						}
+						return;
 					}
-					return;
 				}
 			}
 
@@ -691,122 +700,155 @@ export class AntigravityRuntime {
 			let completeTurn: (() => void) | undefined;
 			let onTurnAbort: (() => void) | undefined;
 			try {
-				await this.modeChanges;
-				this.assertSessionEpoch(key, epoch, sessionEpoch);
-				// A queued caller may hold an obsolete binding after shutdown/mode changes.
-				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
-				if (
-					binding.needsReconstruction || binding.mode !== this.permissionMode ||
-					this.confirmedMode(binding) !== binding.wireMode ||
-					binding.toolFingerprint !== piToolFingerprint(tools) ||
-					context.messages.length < binding.messageCount ||
-					messagesFingerprint(context.messages.slice(0, binding.messageCount)) !==
-					binding.historyFingerprint
-				) {
-					await this.dropBinding(key, binding, true);
+				for (; ;) {
+					await this.modeChanges;
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
+					// A queued caller may hold an obsolete binding after shutdown/mode changes.
 					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
-				}
-				binding.writer = writer;
-				if (binding.modelId !== acpModelId) {
-					try {
-						await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal);
-						binding.modelId = acpModelId;
-					} catch (error) {
-						// A split selection can change the base before effort fails. Neither
-						// the warm cache nor its saved session is trustworthy after failure.
-						await this.invalidateBinding(binding);
-						throw error;
+					if (
+						binding.needsReconstruction || binding.mode !== this.permissionMode ||
+						this.confirmedMode(binding) !== binding.wireMode ||
+						binding.toolFingerprint !== piToolFingerprint(tools) ||
+						context.messages.length < binding.messageCount ||
+						messagesFingerprint(context.messages.slice(0, binding.messageCount)) !==
+						binding.historyFingerprint
+					) {
+						await this.dropBinding(key, binding, true);
+						this.assertSessionEpoch(key, epoch, sessionEpoch);
+						binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
 					}
-				}
+					binding.writer = writer;
+					binding.authBuffer.reset();
+					binding.authRetryContinuation = false;
+					if (binding.modelId !== acpModelId) {
+						try {
+							await binding.connection.setModel(binding.session.sessionId, acpModelId, options.signal);
+							binding.modelId = acpModelId;
+						} catch (error) {
+							// A split selection can change the base before effort fails. Neither
+							// the warm cache nor its saved session is trustworthy after failure.
+							await this.invalidateBinding(binding);
+							throw error;
+						}
+					}
 
-				const fresh = binding.messageCount === 0;
-				let unseenStart = binding.messageCount;
-				const expected = context.messages[unseenStart];
-				if (
-					!fresh &&
-					expected?.role === "assistant" &&
-					binding.expectedAssistantFingerprint === messageFingerprint(expected)
-				) {
-					unseenStart += 1;
-				}
-				const parts = adaptPromptToCapabilities(
-					buildPromptParts(context, fresh, unseenStart, Boolean(binding.bridge && !binding.bridge.empty)),
-					binding.initialize,
-				);
-				await this.modeChanges;
-				this.assertSessionEpoch(key, epoch, sessionEpoch);
-				if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== binding.wireMode) {
-					await this.invalidateBinding(binding);
-					throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
-				}
-				if (isConnectionDead(binding.connection)) {
-					await this.dropBinding(key, binding, false);
-					throw new AntigravityAcpError("process_exit", "Antigravity ACP connection closed before prompting");
-				}
-				binding.instructionsFingerprint = instructionFingerprint(context);
-				binding.needsReconstruction = false;
-				binding.pendingContextCount = context.messages.length;
-				binding.pendingContextFingerprint = messagesFingerprint(context.messages);
-				binding.contextUsed = undefined;
-				binding.inferences = 0;
-				binding.turnCompletion = new Promise<void>((resolve) => {
-					completeTurn = resolve;
-				});
-				this.touchBinding(binding);
-				if (options.signal) {
-					const promptBinding = binding;
-					onTurnAbort = () => abortTurn(promptBinding);
-					options.signal.addEventListener("abort", onTurnAbort, { once: true });
-					if (options.signal.aborted) onTurnAbort();
-				}
-				const response = await binding.connection.prompt(
-					{ sessionId: binding.session.sessionId, prompt: parts.prompt },
-					options.signal,
-				);
-				if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
-				const activeWriter = binding.writer ?? writer;
-				if (binding.abortRequested) throw abortError();
-				const usage = usageFromPrompt(response, model);
-				this.metrics.record(response, usage);
-				// agy reports exhaustion as an ordinary reply; fail it before the turn is persisted.
-				const quota = usage.totalTokens === 0 || response.stopReason === "refusal"
-					? quotaExhaustion(activeWriter.message.content.map((block) => block.type === "text" ? block.text : "").join(""))
-					: undefined;
-				if (quota) {
-					throw new AntigravityAcpError("quota",
-						`Antigravity quota exceeded for ${binding.modelId}.${quota.resetAt ? ` Resets at ${quota.resetAt}.` : ""}`);
-				}
-				if (binding.contextUsed !== undefined) {
-					// Pi checks input + cacheRead for silent overflow, not totalTokens. For multiple inferences,
-					// only the latest context size is known, not its cache split; metrics above keep billed totals.
-					// Legacy agy can count cache reads twice in `used`; ACP 1.5.0 does not. Correct only
-					// a single inference whose reconciled prompt total proves that exact discrepancy.
-					// Never subtract aggregate cache reads from a multi-inference context update.
-					const contextUsed = binding.inferences === 1 && binding.contextUsed === usage.totalTokens + usage.cacheRead
-						? usage.totalTokens
-						: binding.contextUsed;
-					activeWriter.message.usage = {
-						...usage,
-						input: binding.inferences > 1 ? binding.contextUsed : usage.input,
-						cacheRead: binding.inferences > 1 ? 0 : usage.cacheRead,
-						totalTokens: contextUsed,
-					};
-				} else activeWriter.message.usage = usage;
-				activeWriter.message.rawStopReason = response.stopReason;
-				binding.messageCount = binding.pendingContextCount || parts.messageCount;
-				binding.historyFingerprint = binding.pendingContextFingerprint;
-				binding.expectedAssistantFingerprint = messageFingerprint(activeWriter.message);
-				this.persistBinding(binding);
-				switch (response.stopReason) {
-					case "cancelled":
-						throw abortError();
-					case "max_tokens":
-					case "max_turn_requests":
-						activeWriter.done("length");
-						break;
-					default:
-						activeWriter.done("stop");
+					const fresh = binding.messageCount === 0;
+					let unseenStart = binding.messageCount;
+					const expected = context.messages[unseenStart];
+					if (
+						!fresh &&
+						expected?.role === "assistant" &&
+						binding.expectedAssistantFingerprint === messageFingerprint(expected)
+					) {
+						unseenStart += 1;
+					}
+					const parts = adaptPromptToCapabilities(
+						buildPromptParts(context, fresh, unseenStart, Boolean(binding.bridge && !binding.bridge.empty)),
+						binding.initialize,
+					);
+					await this.modeChanges;
+					this.assertSessionEpoch(key, epoch, sessionEpoch);
+					if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== binding.wireMode) {
+						await this.invalidateBinding(binding);
+						throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
+					}
+					if (isConnectionDead(binding.connection)) {
+						await this.dropBinding(key, binding, false);
+						throw new AntigravityAcpError("process_exit", "Antigravity ACP connection closed before prompting");
+					}
+					binding.instructionsFingerprint = instructionFingerprint(context);
+					binding.needsReconstruction = false;
+					binding.pendingContextCount = context.messages.length;
+					binding.pendingContextFingerprint = messagesFingerprint(context.messages);
+					binding.contextUsed = undefined;
+					binding.inferences = 0;
+					binding.turnCompletion = new Promise<void>((resolve) => {
+						completeTurn = resolve;
+					});
+					this.touchBinding(binding);
+					if (options.signal) {
+						const promptBinding = binding;
+						onTurnAbort = () => abortTurn(promptBinding);
+						options.signal.addEventListener("abort", onTurnAbort, { once: true });
+						if (options.signal.aborted) onTurnAbort();
+					}
+					const response = await binding.connection.prompt(
+						{ sessionId: binding.session.sessionId, prompt: parts.prompt },
+						options.signal,
+					);
+					if (onTurnAbort) {
+						options.signal?.removeEventListener("abort", onTurnAbort);
+						onTurnAbort = undefined;
+					}
+					const activeWriter = binding.writer ?? writer;
+					if (binding.abortRequested) throw abortError();
+					const authEnding = binding.authBuffer.consumeAuthEnding();
+					if (authEnding) {
+						const hasEmittedOutput = activeWriter.message.content.length > 0;
+						if (!hasEmittedOutput && !activeWriter.finished && !options.signal?.aborted) {
+							if (activeWriter !== writer) {
+								// Hand back to the waiting continuation so it replays full history (including tool results) once on a fresh process.
+								binding.authRetryContinuation = true;
+								await this.dropBinding(key, binding, true);
+								return;
+							}
+							if (!authRetried) {
+								authRetried = true;
+								completeTurn?.();
+								completeTurn = undefined;
+								binding.turnCompletion = undefined;
+								binding.writer = undefined;
+								await this.dropBinding(key, binding, true);
+								continue;
+							}
+						}
+						await this.dropBinding(key, binding, true);
+						throw new AntigravityAcpError("auth", `Antigravity authentication failed: ${authEnding}`);
+					}
+					const trailing = binding.authBuffer.flush();
+					if (trailing) activeWriter.text(trailing);
+					const usage = usageFromPrompt(response, model);
+					this.metrics.record(response, usage);
+					// agy reports exhaustion as an ordinary reply; fail it before the turn is persisted.
+					const quota = usage.totalTokens === 0 || response.stopReason === "refusal"
+						? quotaExhaustion(activeWriter.message.content.map((block) => block.type === "text" ? block.text : "").join(""))
+						: undefined;
+					if (quota) {
+						throw new AntigravityAcpError("quota",
+							`Antigravity quota exceeded for ${binding.modelId}.${quota.resetAt ? ` Resets at ${quota.resetAt}.` : ""}`);
+					}
+					if (binding.contextUsed !== undefined) {
+						// Pi checks input + cacheRead for silent overflow, not totalTokens. For multiple inferences,
+						// only the latest context size is known, not its cache split; metrics above keep billed totals.
+						// Legacy agy can count cache reads twice in `used`; ACP 1.5.0 does not. Correct only
+						// a single inference whose reconciled prompt total proves that exact discrepancy.
+						// Never subtract aggregate cache reads from a multi-inference context update.
+						const contextUsed = binding.inferences === 1 && binding.contextUsed === usage.totalTokens + usage.cacheRead
+							? usage.totalTokens
+							: binding.contextUsed;
+						activeWriter.message.usage = {
+							...usage,
+							input: binding.inferences > 1 ? binding.contextUsed : usage.input,
+							cacheRead: binding.inferences > 1 ? 0 : usage.cacheRead,
+							totalTokens: contextUsed,
+						};
+					} else activeWriter.message.usage = usage;
+					activeWriter.message.rawStopReason = response.stopReason;
+					binding.messageCount = binding.pendingContextCount || parts.messageCount;
+					binding.historyFingerprint = binding.pendingContextFingerprint;
+					binding.expectedAssistantFingerprint = messageFingerprint(activeWriter.message);
+					this.persistBinding(binding);
+					switch (response.stopReason) {
+						case "cancelled":
+							throw abortError();
+						case "max_tokens":
+						case "max_turn_requests":
+							activeWriter.done("length");
+							break;
+						default:
+							activeWriter.done("stop");
+					}
+					break;
 				}
 			} catch (error) {
 				if ((binding.permission || binding.pendingTools.size > 0) && (binding.writer ?? writer).finished) {
@@ -826,6 +868,7 @@ export class AntigravityRuntime {
 				binding.turnCompletion = undefined;
 				binding.abortRequested = false;
 				binding.writer = undefined;
+				binding.authBuffer.reset();
 				this.touchBinding(binding);
 				release();
 				if (this.queues.get(key) === queue) this.queues.delete(key);
@@ -963,7 +1006,11 @@ export class AntigravityRuntime {
 				onPermission: (request) => this.requestPermission(binding, request),
 				// agy retries in silence; without this the turn shows no progress at all.
 				onRetryNote: (sessionId, note) => {
-					if (binding && sessionId === binding.session.sessionId) binding.writer?.thinking(`\n[Antigravity retry] ${note}\n`);
+					if (binding && sessionId === binding.session.sessionId && binding.writer) {
+						const flushed = binding.authBuffer?.flush();
+						if (flushed) binding.writer.text(flushed);
+						binding.writer.thinking(`\n[Antigravity retry] ${note}\n`);
+					}
 				},
 			},
 		});
@@ -1040,6 +1087,8 @@ export class AntigravityRuntime {
 				pendingContextCount: 0,
 				pendingContextFingerprint: messagesFingerprint([]),
 				writer,
+				authBuffer: new AuthBannerHold(),
+				authRetryContinuation: false,
 				permission: undefined,
 				pendingTools: new Map(),
 				contextUsed: undefined,
@@ -1120,6 +1169,8 @@ export class AntigravityRuntime {
 				binding.pendingTools.set(invocation.id, { invocation, resolve: (result) => { held(); resolve(result); } });
 				// End the slice that received this call; by the time the timer fires Pi may already
 				// be streaming the continuation through a newer writer.
+				const flushed = binding.authBuffer?.flush();
+				if (flushed) batchWriter.text(flushed);
 				batchWriter.toolCall(invocation.id, invocation.name, invocation.arguments);
 				if (binding.toolBatchTimer) clearTimeout(binding.toolBatchTimer);
 				const batchTimer = setTimeout(() => {
@@ -1161,6 +1212,8 @@ export class AntigravityRuntime {
 			timer.unref();
 			binding.permission = { id, request, resolve, timer };
 			try {
+				const flushed = binding.authBuffer?.flush();
+				if (flushed) binding.writer?.text(flushed);
 				binding.writer?.toolCall(id, PERMISSION_TOOL_NAME, { requestId: id });
 				// This ends the slice, including any Pi tool calls still in the batching window.
 				if (binding.toolBatchTimer) clearTimeout(binding.toolBatchTimer);
@@ -1184,13 +1237,25 @@ export class AntigravityRuntime {
 		}
 		if (!binding.writer) return;
 		for (const activity of mapSessionUpdate(notification)) {
-			if (activity.type === "text") binding.writer.text(activity.delta);
-			else if (activity.type === "thought") binding.writer.thinking(activity.delta);
-			else if (activity.type === "plan") binding.writer.thinking(activity.text);
-			else if (activity.type === "tool") {
+			if (activity.type === "text") {
+				const emit = binding.authBuffer.push(activity.delta);
+				if (emit) binding.writer.text(emit);
+			} else if (activity.type === "thought") {
+				const flushed = binding.authBuffer?.flush();
+				if (flushed) binding.writer.text(flushed);
+				binding.writer.thinking(activity.delta);
+			} else if (activity.type === "plan") {
+				const flushed = binding.authBuffer?.flush();
+				if (flushed) binding.writer.text(flushed);
+				binding.writer.thinking(activity.text);
+			} else if (activity.type === "tool") {
 				if (this.toolActivityMode === "full") {
+					const flushed = binding.authBuffer?.flush();
+					if (flushed) binding.writer.text(flushed);
 					binding.writer.thinking(activity.text);
 				} else if (this.toolActivityMode === "compact" && !activity.isUpdate) {
+					const flushed = binding.authBuffer?.flush();
+					if (flushed) binding.writer.text(flushed);
 					binding.writer.thinking(activity.compactText);
 				}
 			} else if (activity.type === "usage") {

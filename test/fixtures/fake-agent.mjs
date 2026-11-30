@@ -464,6 +464,53 @@ for await (const line of rl) {
 			});
 			continue;
 		}
+		if (scenario === "unauthenticated-banner") {
+			const counterFile = process.env.FAKE_UNAUTH_COUNTER_FILE;
+			const attempt = counterFile
+				? Number(fs.existsSync(counterFile) ? fs.readFileSync(counterFile, "utf8") : "0") + 1
+				: 1;
+			if (counterFile) fs.writeFileSync(counterFile, String(attempt));
+			if (text.includes("tool-continuation") && attempt === 1 && bridgeTarget) {
+				bridgePromptId = id;
+				void invokeMcpTool(bridgeTarget, "from gemini").then(() => {
+					if (bridgePromptId !== id) return;
+					bridgePromptId = undefined;
+					notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials.\n" } });
+					send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+				}).catch(() => undefined);
+				continue;
+			}
+			if (text.includes("tool-continuation") && attempt > 1) {
+				notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "tool turn recovered" } });
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+				continue;
+			}
+			if (text.includes("quoted")) {
+				notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "agy said\n⚠ UNAUTHENTICATED" } });
+				notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: " (code 401): Request had invalid credentials.\nThat line is agy's, not mine." } });
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+				continue;
+			}
+			if (text.includes("partial")) {
+				notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial output" } });
+				notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials.\n" } });
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+				continue;
+			}
+			if (text.includes("permanent") || attempt === 1) {
+				if (text.includes("expired")) {
+					notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ Authentication expired. Please log back in.\n" } });
+				} else {
+					notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ UNAUTHENTICATED" } });
+					notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: " (code 401): Request had invalid authentication credentials.\n" } });
+				}
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+				continue;
+			}
+			notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered on fresh process" } });
+			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			continue;
+		}
 		if (text.startsWith("usage multi")) {
 			const used = text.includes("overflow") ? 1100000 : text.includes("boundary") ? 1000000 : 270000;
 			const inputs = [270000, 270000, 270000, used];

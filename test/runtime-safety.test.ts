@@ -39,7 +39,8 @@ function setup(
 	const runtime = new AntigravityRuntime((options) => {
 		const connection = new AntigravityAcpConnection({
 			...options, command: process.execPath,
-			args: [fakeAgent, ...(scenario ? [scenario] : [])], env: { ...process.env, FAKE_AGENT_LOG_FILE: log }
+			args: [fakeAgent, ...(scenario ? [scenario] : [])],
+			env: { ...process.env, FAKE_AGENT_LOG_FILE: log, FAKE_UNAUTH_COUNTER_FILE: path.join(root, "unauth-count") }
 		});
 		connections.push(connection); return connection;
 	}, mode, store, runtimeOptions);
@@ -756,6 +757,76 @@ describe("quota exhaustion", () => {
 		const message = await turn(runtime, [user("quoted")], "quota");
 		expect(message.stopReason).toBe("stop");
 		expect(message.content).toEqual([expect.objectContaining({ type: "text", text: expect.stringContaining("You have reached your current quota") })]);
+	});
+});
+
+describe("unauthenticated banner recovery", () => {
+	it.each(["transient", "expired"])("restarts a fresh process once and answers cleanly on transient %s banner", async (kind) => {
+		const { runtime, connections } = setup("unauthenticated-banner");
+		const message = await turn(runtime, [user(kind)], `unauth-${kind}`);
+		expect(message.stopReason).toBe("stop");
+		expect(message.content).toEqual([{ type: "text", text: "recovered on fresh process" }]);
+		expect(connections).toHaveLength(2);
+		expect(connections[0]?.process.alive).toBe(false);
+		expect(connections[1]?.process.alive).toBe(true);
+	});
+
+	it("retries once on a fresh process, then drops it and fails with an auth error when 401 persists", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime, connections } = setup("unauthenticated-banner", "yolo", store);
+		const message = await turn(runtime, [user("permanent")], "unauth-perm");
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toContain("Antigravity authentication failed: UNAUTHENTICATED (code 401)");
+		expect(isRetryableAssistantError(message)).toBe(false);
+		expect(connections).toHaveLength(2);
+		expect(connections[0]?.process.alive).toBe(false);
+		expect(connections[1]?.process.alive).toBe(false);
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect(store.get("unauth-perm")).toBeUndefined();
+	});
+
+	it("preserves partial text before a 401 ending, skips retry, and drops the stale process", async () => {
+		const { runtime, connections } = setup("unauthenticated-banner");
+		const message = await turn(runtime, [user("partial")], "unauth-partial");
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toContain("Antigravity authentication failed: UNAUTHENTICATED (code 401)");
+		expect(message.content).toEqual([{ type: "text", text: "partial output" }]);
+		expect(connections).toHaveLength(1);
+		expect(connections[0]?.process.alive).toBe(false);
+		expect((await runtime.snapshot()).bindings).toBe(0);
+	});
+
+	it("recovers transparently when a 401 banner arrives during a live tool continuation", async () => {
+		const { runtime, connections } = setup("unauthenticated-banner");
+		const first = await drain(runtime.stream(model, { tools, messages: [user("tool-continuation")] }, { sessionId: "unauth-tool", apiKey: "test-key" }));
+		expect(first.stopReason).toBe("toolUse");
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("missing tool call");
+		const second = await drain(runtime.stream(model, {
+			tools,
+			messages: [
+				user("tool-continuation"),
+				first,
+				{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "done" }], isError: false, timestamp: 2 },
+			],
+		}, { sessionId: "unauth-tool", apiKey: "test-key" }));
+		expect(second.stopReason).toBe("stop");
+		expect(second.content).toEqual([{ type: "text", text: "tool turn recovered" }]);
+		expect(connections).toHaveLength(2);
+		expect(connections[0]?.process.alive).toBe(false);
+		expect(connections[1]?.process.alive).toBe(true);
+	});
+
+	it("keeps a reply that quotes the 401 wording mid-message", async () => {
+		const { runtime, connections } = setup("unauthenticated-banner");
+		const message = await turn(runtime, [user("quoted")], "unauth-quoted");
+		expect(message.stopReason).toBe("stop");
+		expect(message.content).toEqual([{
+			type: "text",
+			text: "agy said\n⚠ UNAUTHENTICATED (code 401): Request had invalid credentials.\nThat line is agy's, not mine.",
+		}]);
+		expect(connections).toHaveLength(1);
 	});
 });
 

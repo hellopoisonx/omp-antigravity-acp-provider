@@ -23,6 +23,101 @@ export function quotaExhaustion(text: string, now = Date.now()): { resetAt?: str
 	return {};
 }
 
+const UNAUTH_CORE = "⚠ UNAUTHENTICATED (code 401)";
+const AUTH_EXPIRED_CORE = "⚠ Authentication expired. Please log back in.";
+
+function matchesAuthBannerLine(line: string): boolean {
+	return (
+		line === AUTH_EXPIRED_CORE ||
+		line === UNAUTH_CORE ||
+		line.startsWith(`${UNAUTH_CORE}:`) ||
+		line.startsWith(`${UNAUTH_CORE} `)
+	);
+}
+
+/** Matches agy's standalone auth-failure ending line (nothing non-whitespace follows).
+ * Returns the banner text without its leading "⚠ " marker. */
+export function unauthenticatedEnding(text: string): string | undefined {
+	const trimmed = text.trimEnd();
+	if (!trimmed) return undefined;
+	const newline = trimmed.lastIndexOf("\n");
+	const line = (newline >= 0 ? trimmed.slice(newline + 1) : trimmed).replace(/\r$/u, "");
+	return matchesAuthBannerLine(line) ? line.slice(2).trim() : undefined;
+}
+
+function mightBeAuthEndingTail(tail: string): boolean {
+	const body = tail.replace(/^[\r\n]+/u, "");
+	if (!body) return true;
+	const newline = body.indexOf("\n");
+	if (newline >= 0) {
+		const firstLine = body.slice(0, newline).replace(/\r$/u, "");
+		const rest = body.slice(newline + 1);
+		return rest.trim().length === 0 && matchesAuthBannerLine(firstLine);
+	}
+	const line = body.replace(/\r$/u, "");
+	return (
+		UNAUTH_CORE.startsWith(line) ||
+		AUTH_EXPIRED_CORE.startsWith(line) ||
+		line.startsWith(`${UNAUTH_CORE}:`) ||
+		line.startsWith(`${UNAUTH_CORE} `)
+	);
+}
+
+/** Buffers a potential trailing agy auth-failure banner across text chunks so a
+ * clean turn can retry on a fresh process before emitting anything to Pi. */
+export class AuthBannerHold {
+	private held = "";
+	private atLineStart = true;
+
+	push(delta: string): string {
+		if (!delta) return "";
+		const buf = this.held + delta;
+		this.held = "";
+		let split = -1;
+		if (this.atLineStart && mightBeAuthEndingTail(buf)) {
+			split = 0;
+		} else {
+			for (let i = 0; i < buf.length; i++) {
+				if (buf[i] !== "\n") continue;
+				const start = i > 0 && buf[i - 1] === "\r" ? i - 1 : i;
+				if (mightBeAuthEndingTail(buf.slice(start))) {
+					split = start;
+					break;
+				}
+			}
+		}
+		if (split < 0) {
+			this.atLineStart = buf.endsWith("\n");
+			return buf;
+		}
+		const emit = buf.slice(0, split);
+		this.held = buf.slice(split);
+		if (emit) this.atLineStart = emit.endsWith("\n");
+		return emit;
+	}
+
+	consumeAuthEnding(): string | undefined {
+		const ending = unauthenticatedEnding(this.held);
+		if (ending) {
+			this.held = "";
+			this.atLineStart = true;
+		}
+		return ending;
+	}
+
+	flush(): string {
+		const out = this.held;
+		this.held = "";
+		if (out) this.atLineStart = out.endsWith("\n");
+		return out;
+	}
+
+	reset(): void {
+		this.held = "";
+		this.atLineStart = true;
+	}
+}
+
 /** agy retries a model-path 429 forever, logging only to stderr: no update and no reply.
  * Tolerate this many retries per inference before failing the prompt. */
 export const RESOURCE_EXHAUSTED_MAX_RETRIES = 2;
